@@ -50,6 +50,13 @@ export interface Params {
   buySlippageBps: number;
   /** Keep this many position slots free for probes while pyramiding. */
   probeReserveSlots: number;
+  /** Entry gate: skip coins younger than this (bundled launches that jump in their first slots get dumped). */
+  minAgeSlots: number;
+  /** Entry gate: distinct buyers per SOL of real reserve (a crowd, not a few whales). */
+  minBuyersPerSol: number;
+  /** BankDesk: once price reaches avg entry x bankMult, sell bankFrac of the position (once). */
+  bankMult: number;
+  bankFrac: number;
   /** QuotaDesk: distinct coins to have probed by the end of a 6h window (the bar needs 20). */
   quotaCoins: number;
   /** QuotaDesk: relaxed gate (real SOL floor, distinct buyers) used only while behind pace. */
@@ -85,6 +92,12 @@ export const DEFAULTS: Params = {
   staleSlots: 1717,
   buySlippageBps: 1220,
   probeReserveSlots: 1,
+  // pass 2: skip coins under ~160 s old; bundled launches still open 2 slots after a jump are mostly
+  // dumped (event study), and this cut the tuning set's worst window from -0.128 to -0.063 SOL
+  minAgeSlots: 400,
+  minBuyersPerSol: 0,
+  bankMult: 99,
+  bankFrac: 0,
   quotaCoins: 40,
   quotaMinRealSol: 1.5,
   quotaMinBuyers: 8,
@@ -113,6 +126,7 @@ interface Book {
   peakPrice: number;
   openedSlot: number;
   armed: boolean;
+  banked: boolean;
   closed: boolean;
 }
 
@@ -154,24 +168,12 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
     }
   }
 
-  /** Real SOL gained over the last `window` slots. */
+  /** Real SOL gained over the last `window` slots (from 0 when the coin is younger than that). */
   function momentum(c: CoinRecord, now: number, window: number): number {
     if (c.path.length === 0) return 0;
     const cur = c.path[c.path.length - 1]![1];
-    let base = cur;
-    for (let i = c.path.length - 1; i >= 0; i--) {
-      if (c.path[i]![0] < now - window) break;
-      base = c.path[i]![1];
-    }
-    // the sample just before the window, when there is one
-    for (let i = c.path.length - 1; i >= 0; i--) {
-      if (c.path[i]![0] < now - window) {
-        base = c.path[i]![1];
-        break;
-      }
-      if (i === 0) base = 0;
-    }
-    return cur - base;
+    for (let i = c.path.length - 1; i >= 0; i--) if (c.path[i]![0] < now - window) return cur - c.path[i]![1];
+    return cur;
   }
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
@@ -207,7 +209,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       if (c === undefined || c.complete) continue;
       const px = price(c.virtual_quote_reserves, c.virtual_token_reserves);
       const avg = Number(h.cost_lamports) / Number(h.token_amount);
-      const book = b ?? { lastRungPrice: avg, rungs: 0, lastRungSol: 0, peakPrice: px, openedSlot: now, armed: false, closed: false };
+      const book = b ?? { lastRungPrice: avg, rungs: 0, lastRungSol: 0, peakPrice: px, openedSlot: now, armed: false, banked: false, closed: false };
       if (b === undefined) books.set(mint, book);
       if (px > book.peakPrice) book.peakPrice = px;
       if (!book.armed && px >= avg * P.armMult) book.armed = true;
@@ -216,6 +218,17 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       if (book.armed) exit = px <= book.peakPrice * (1 - P.trailFall);
       else exit = px <= avg * (1 - P.hardStop) || now - book.openedSlot > P.probeSlots;
       if (rec !== undefined && now - rec.lastTradeSlot > P.staleSlots) exit = true;
+      // BankDesk: take part of a winner off the table once, let the rest ride the trail.
+      if (!exit && !book.banked && P.bankFrac > 0 && px >= avg * P.bankMult) {
+        const part = BigInt(Math.floor(Number(h.token_amount) * P.bankFrac));
+        if (part > 0n && part < h.token_amount) {
+          orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
+          inFlight.add(mint);
+          book.banked = true;
+          book.armed = true;
+          continue;
+        }
+      }
       if (exit) {
         orders.push({ side: 'sell', mint, token_amount: h.token_amount, max_slippage_bps: 10_000 });
         inFlight.add(mint);
@@ -270,8 +283,11 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       const c = state.curves.get(mint);
       if (rec === undefined || c === undefined || c.complete) continue;
       const real = Number(c.real_quote_reserves) / SOL;
+      const age = now - rec.createdSlot;
       const strict =
-        now - rec.createdSlot <= P.maxAgeSlots &&
+        age <= P.maxAgeSlots &&
+        age >= P.minAgeSlots &&
+        rec.buyers.size >= P.minBuyersPerSol * real &&
         real >= P.minRealSol &&
         real <= P.maxRealSol &&
         rec.buyers.size >= P.minBuyers &&
@@ -282,7 +298,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       if (exposure + probe > exposureCap) continue;
       const px = price(c.virtual_quote_reserves, c.virtual_token_reserves);
       orders.push({ side: 'buy', mint, quote_lamports: probe, max_slippage_bps: P.buySlippageBps });
-      books.set(mint, { lastRungPrice: px, rungs: 0, lastRungSol: P.probeSol, peakPrice: px, openedSlot: now, armed: false, closed: false });
+      books.set(mint, { lastRungPrice: px, rungs: 0, lastRungSol: P.probeSol, peakPrice: px, openedSlot: now, armed: false, banked: false, closed: false });
       inFlight.add(mint);
       committed++;
       exposure += probe;
