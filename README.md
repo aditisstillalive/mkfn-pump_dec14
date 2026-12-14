@@ -49,6 +49,29 @@ Kit grader (`grade-local --driver docker`, 24h dev day), both executions identic
   of the gains. `--stress 10` on rebuilt copies of the dev window: median -0.12, p10 -0.18,
   p90 -0.07 SOL, 10 of 10 lost money. Expect a small loss on an unseen window, not a profit.
 
+### Pass 4: review hardening
+
+Four changes from the review of pass 2:
+- **Drawdown halt** (`haltDrawdown` 0.25): once equity falls 25% below its peak, the bot stops adding
+  and stops opening strict probes and survivors. Exits continue, and QuotaDesk probes continue while
+  behind pace, so the coin bar is still met. Forcing the halt from the first batch (0.2%) still meets
+  the bar in all 7 windows (40-43 coins).
+- **Quota pacing:** the pace now counts coins with a real round trip (at least 0.01 SOL bought and a
+  sell filled) plus coins held or being bought. It is recomputed from the account each batch, so a
+  front-loaded start cannot freeze it. Ending the pace at 85% of the window instead added probes and
+  cost 0.044 SOL on H1, so the pace still spans the full window.
+- **Pyramid rungs count on fill:** a failed or rejected add no longer uses up a rung or moves the
+  rung price.
+- `probeReserveSlots` is removed; it was never read.
+
+| | D1 | D2 | D3 | D4 | F1 | **H1** | **H2** | tune mean | **held-out mean** |
+|---|---|---|---|---|---|---|---|---|---|
+| pass 2 | +0.046 | -0.060 | -0.063 | -0.025 | -0.006 | **-0.083** | **-0.077** | -0.021 | **-0.080** |
+| pass 4 | +0.046 | -0.060 | -0.071 | -0.025 | -0.026 | **-0.083** | **-0.077** | -0.027 | **-0.080** |
+
+Held-out is unchanged. On tune, D3 and F1 lose slightly more: an add that failed is now retried
+instead of being counted as a rung.
+
 ### Pass 3: survivor pyramid (tested, not adopted)
 
 `mode: 'survivor'` switches to a SurvivorDesk. It buys a coin at least `svMinAge` slots old when its

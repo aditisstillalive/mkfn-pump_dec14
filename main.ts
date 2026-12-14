@@ -51,8 +51,8 @@ export interface Params {
   /** Exit any position whose curve saw no trade for this many slots. */
   staleSlots: number;
   buySlippageBps: number;
-  /** Keep this many position slots free for probes while pyramiding. */
-  probeReserveSlots: number;
+  /** Drawdown halt: once equity falls this share below its peak, open nothing new and add nothing (exits go on). */
+  haltDrawdown: number;
   /** Entry gate: skip coins younger than this (bundled launches that jump in their first slots get dumped). */
   minAgeSlots: number;
   /** Entry gate: distinct buyers per SOL of real reserve (a crowd, not a few whales). */
@@ -92,6 +92,8 @@ export interface Params {
 
 /** Slots in the 6-hour window (~0.4 s a slot): the QuotaDesk paces itself over this. */
 const WINDOW_SLOTS = 54_000;
+/** A coin counts toward the bar once at least this much SOL was bought in it and a sell filled. */
+const BAR_LAMPORTS = 10_000_000n;
 
 /**
  * Pass-1 settings: the most robust point of a 120-config random sweep (tools/sweep.ts, space s1),
@@ -117,7 +119,7 @@ export const DEFAULTS: Params = {
   probeSlots: 246,
   staleSlots: 1717,
   buySlippageBps: 1220,
-  probeReserveSlots: 1,
+  haltDrawdown: 0.25,
   // pass 2: skip coins under ~160 s old; bundled launches still open 2 slots after a jump are mostly
   // dumped (event study), and this cut the tuning set's worst window from -0.128 to -0.063 SOL
   minAgeSlots: 400,
@@ -179,24 +181,29 @@ interface Book {
   kind?: 'survivor';
   /** Real SOL reserve when the survivor was opened: adds are stepped from here. */
   entryReal?: number;
+  /** A pyramid add in flight: applied to rungs/lastRungPrice/lastRungSol only if it fills. */
+  pendingRung?: { price: number; sol: number };
 }
 
 const price = (vq: bigint, vt: bigint): number => (vt === 0n ? 0 : Number(vq) / Number(vt));
 
 /** Buys in flight on coins not yet filled: they will count toward the bar once they fill. */
-function inFlightBuys(state: BotState): number {
-  let n = 0;
-  for (const p of state.pending.values()) if (p.order.side === 'buy' && !state.positions.has(p.order.mint)) n++;
-  return n;
+function inFlightBuys(state: BotState, counted: Set<string>): number {
+  const mints = new Set<string>();
+  for (const p of state.pending.values()) if (p.order.side === 'buy' && !counted.has(p.order.mint)) mints.add(p.order.mint);
+  return mints.size;
 }
 
 export function createBot(overrides: Partial<Params> = {}): Bot {
   const P: Params = { ...DEFAULTS, ...overrides };
   const coins = new Map<string, CoinRecord>();
   const books = new Map<string, Book>();
-  /** Coins with at least one filled buy: what the round-trip bar counts (closes complete the trip). */
-  const filledCoins = new Set<string>();
+  /** Bar ledger: SOL bought per coin, and coins with >= BAR_LAMPORTS bought and a filled sell. */
+  const boughtLamports = new Map<string, bigint>();
+  const roundTripped = new Set<string>();
   let firstSlot = -1;
+  /** Highest equity estimate seen, for the drawdown halt. */
+  let peakEquity = 0;
 
   /** Coins whose real reserve first reached svCrossSol in this batch (always on a buy: sells only lower it). */
   let crossings: string[] = [];
@@ -250,6 +257,27 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
     const cap = state.hello.caps.max_orders_per_batch;
     const tx = state.txFeeLamports();
     const now = state.slot;
+
+    // Fill pass: pyramid rungs count only when their buy fills; the bar ledger records buys and sells.
+    for (const f of batch.fills) {
+      if (f.status !== 'filled') {
+        if (f.side === 'buy') {
+          const b = books.get(f.mint);
+          if (b !== undefined) b.pendingRung = undefined;
+        }
+        continue;
+      }
+      if (f.side === 'buy') {
+        boughtLamports.set(f.mint, (boughtLamports.get(f.mint) ?? 0n) + BigInt(f.quote_lamports));
+        const b = books.get(f.mint);
+        if (b?.pendingRung !== undefined) {
+          b.rungs++;
+          b.lastRungPrice = b.pendingRung.price;
+          b.lastRungSol = b.pendingRung.sol;
+          b.pendingRung = undefined;
+        }
+      } else if ((boughtLamports.get(f.mint) ?? 0n) >= BAR_LAMPORTS) roundTripped.add(f.mint);
+    }
 
     const inFlight = new Set<string>();
     let pendingBuyCost = 0n;
@@ -311,6 +339,11 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       }
     }
 
+    // Drawdown halt: below (1 - haltDrawdown) of the peak, no adds, no survivors, no strict probes.
+    // Exits go on, and QuotaDesk probes too while behind pace, so the coin bar is still met.
+    if (equity > peakEquity) peakEquity = equity;
+    const halted = equity < peakEquity * (1 - P.haltDrawdown);
+
     // ---- PyramidDesk
     const maxOpen = state.hello.caps.max_open_positions;
     let committed = state.committedPositionCount();
@@ -319,7 +352,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
     const coinCap = lamports(equity * P.coinCapFrac);
     let free = state.freeCashLamports();
     for (const [mint, h] of state.positions) {
-      if (orders.length >= cap) break;
+      if (orders.length >= cap || halted) break;
       if (inFlight.has(mint)) continue;
       const b = books.get(mint);
       const c = state.curves.get(mint);
@@ -338,16 +371,15 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       inFlight.add(mint);
       exposure += size;
       free -= size + tx;
-      b.rungs++;
-      b.lastRungPrice = px;
-      b.lastRungSol = Number(size) / SOL;
+      // The rung counts only once its buy fills (see the fill pass at the top of onBatch).
+      b.pendingRung = { price: px, sol: Number(size) / SOL };
     }
 
     // ---- SurvivorDesk (mode 'survivor'): coins that survived to svCrossSol of real reserve.
     // A held survivor's target cost is svOpenSol plus svAddSol per further svAddStepSol of reserve since
     // entry (at most svMaxAdds adds); each batch buys toward the target in chunks the per-reply size cap
     // allows, inside the per-coin and total exposure caps (which count pending buys).
-    if (P.mode === 'survivor') {
+    if (P.mode === 'survivor' && !halted) {
       const svCoinCap = lamports(equity * P.svCoinCapFrac);
       const svExposureCap = lamports(equity * P.svExposureFrac);
       const minChunk = lamports(0.01);
@@ -401,10 +433,15 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
 
     // ---- ProbeDesk (and QuotaDesk: relaxed gate while the distinct-coin count is behind pace).
     // In 'survivor' mode only the QuotaDesk probes, and it leaves svReserveSlots free for survivors.
-    for (const f of batch.fills) if (f.side === 'buy' && f.status === 'filled') filledCoins.add(f.mint);
+    // Pace counts coins already round-tripped plus coins held or being bought (each will round-trip by
+    // the end, the harness flattens what is left). Both sides are recomputed each batch from the account
+    // and the fills, so a front-loaded start only puts the count ahead for a while; it cannot freeze it.
+    // (Ending the pace at 85% of the window instead cost 0.03 SOL on H1 for no bar benefit: pass 4.)
     if (firstSlot < 0) firstSlot = now;
-    const pace = (P.quotaCoins * Math.min(1, (now - firstSlot) / WINDOW_SLOTS));
-    const behind = filledCoins.size + inFlightBuys(state) < pace;
+    const pace = P.quotaCoins * Math.min(1, (now - firstSlot) / WINDOW_SLOTS);
+    const counted = new Set(roundTripped);
+    for (const mint of state.positions.keys()) counted.add(mint);
+    const behind = counted.size + inFlightBuys(state, counted) < pace;
     const probe = lamports(P.probeSol);
     const survivorMode = P.mode === 'survivor';
     const probeSlotLimit = survivorMode ? maxOpen - P.svReserveSlots : maxOpen;
@@ -421,6 +458,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       const age = now - rec.createdSlot;
       const strict =
         !survivorMode &&
+        !halted &&
         age <= P.maxAgeSlots &&
         age >= P.minAgeSlots &&
         rec.buyers.size >= P.minBuyersPerSol * real &&
