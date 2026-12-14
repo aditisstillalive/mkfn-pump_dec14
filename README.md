@@ -42,8 +42,12 @@ Pass 2 adds a minimum coin age (400 slots) to the probe gate, plus a BankDesk, a
 survive the held-out windows. Max drawdown stays under 2% in every window; the bar is met everywhere
 with 2x margin.
 
-Kit grader (`grade-local --driver docker`, 24h dev day), pass 1: -0.19 SOL, 205 coins
-round-tripped, max drawdown 3.3%, both executions identical.
+Kit grader (`grade-local --driver docker`, 24h dev day), both executions identical:
+
+- pass 1: -0.19 SOL, 205 coins round-tripped, max drawdown 3.3%
+- pass 2: -0.012 SOL (90% interval -0.15 .. +0.19), 95 coins, max drawdown 1.5%; 3 coins made 71%
+  of the gains. `--stress 10` on rebuilt copies of the dev window: median -0.12, p10 -0.18,
+  p90 -0.07 SOL, 10 of 10 lost money. Expect a small loss on an unseen window, not a profit.
 
 ## What the data says
 
