@@ -9,6 +9,9 @@
 //                      each bigger than the one before), inside a per-coin and a total exposure cap.
 //   4. ProbeDesk       opens small probes (>= 0.01 SOL so each counts toward the 20-coin bar) on young
 //                      coins with real demand, while position slots are free.
+// Pass 3 adds a SurvivorDesk behind mode: 'survivor' (buy aged coins as their reserve first crosses
+// ~30 SOL, add per further reserve step, ride to completion). It lost on the held-out windows, so the
+// default stays 'probe' (README, pass 3).
 // Guards: a buy that fails or is rejected never leaves a phantom position (positions are read from the
 // account, never assumed); exposure counts pending buys too, so adds cannot bypass the cap; at most one
 // order in flight per coin. Deterministic: no clock, no Math.random.
@@ -62,6 +65,29 @@ export interface Params {
   /** QuotaDesk: relaxed gate (real SOL floor, distinct buyers) used only while behind pace. */
   quotaMinRealSol: number;
   quotaMinBuyers: number;
+  /** Strategy: 'probe' = pass-2 probe pyramid; 'survivor' = pass-3 survivor pyramid (probes only for the bar). */
+  mode: 'probe' | 'survivor';
+  /** SurvivorDesk gate: coin at least this old when its real reserve first crosses svCrossSol on a buy. */
+  svMinAge: number;
+  svCrossSol: number;
+  /** SurvivorDesk gate: skip when one wallet holds more than this share of the tokens sold off the curve. */
+  svMaxTopShare: number;
+  /** SurvivorDesk sizing: open svOpenSol, then add svAddSol per further svAddStepSol of real reserve. */
+  svOpenSol: number;
+  svAddSol: number;
+  svAddStepSol: number;
+  svMaxAdds: number;
+  /** SurvivorDesk exits: stop at avg x svStop; trail arms at avg x svArm, sells svTrail below the best price. */
+  svStop: number;
+  svArm: number;
+  svTrail: number;
+  /** SurvivorDesk: exit a survivor whose curve saw no trade for this many slots (else ride to completion). */
+  svStaleSlots: number;
+  /** Position slots kept free of probes for survivors. */
+  svReserveSlots: number;
+  /** SurvivorDesk caps: per-coin cost and total cost (open + pending buys) as shares of equity. */
+  svCoinCapFrac: number;
+  svExposureFrac: number;
 }
 
 /** Slots in the 6-hour window (~0.4 s a slot): the QuotaDesk paces itself over this. */
@@ -101,6 +127,21 @@ export const DEFAULTS: Params = {
   quotaCoins: 40,
   quotaMinRealSol: 1.5,
   quotaMinBuyers: 8,
+  mode: 'probe',
+  svMinAge: 200,
+  svCrossSol: 30,
+  svMaxTopShare: 0.45,
+  svOpenSol: 0.5,
+  svAddSol: 1.5,
+  svAddStepSol: 8,
+  svMaxAdds: 3,
+  svStop: 0.65,
+  svArm: 1.3,
+  svTrail: 0.4,
+  svStaleSlots: 3000,
+  svReserveSlots: 2,
+  svCoinCapFrac: 0.5,
+  svExposureFrac: 0.9,
 };
 
 const SOL = Number(LAMPORTS_PER_SOL);
@@ -115,6 +156,12 @@ interface CoinRecord {
   lastTradeSlot: number;
   /** (slot, real SOL) samples, one per slot with trades, for momentum. */
   path: Array<[number, number]>;
+  /** Real token reserve at creation: tokens sold off the curve = this minus the current one. */
+  initRealTokens: bigint;
+  /** Net tokens bought per wallet (sells subtract), for the top-holder share. */
+  holders: Map<string, bigint>;
+  /** The real SOL reserve has reached svCrossSol at least once. */
+  crossed: boolean;
 }
 
 /** What the bot remembers about a coin it has traded. */
@@ -128,6 +175,10 @@ interface Book {
   armed: boolean;
   banked: boolean;
   closed: boolean;
+  /** 'survivor' books follow the SurvivorDesk's sizing and exits; others are probes. */
+  kind?: 'survivor';
+  /** Real SOL reserve when the survivor was opened: adds are stepped from here. */
+  entryReal?: number;
 }
 
 const price = (vq: bigint, vt: bigint): number => (vt === 0n ? 0 : Number(vq) / Number(vt));
@@ -147,19 +198,36 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
   const filledCoins = new Set<string>();
   let firstSlot = -1;
 
+  /** Coins whose real reserve first reached svCrossSol in this batch (always on a buy: sells only lower it). */
+  let crossings: string[] = [];
+
   function track(batch: Batch): void {
+    crossings = [];
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        coins.set(e.mint, { createdSlot: e.slot, buyers: new Set(), buys: 0, sells: 0, lastTradeSlot: e.slot, path: [] });
+        coins.set(e.mint, {
+          createdSlot: e.slot, buyers: new Set(), buys: 0, sells: 0, lastTradeSlot: e.slot, path: [],
+          initRealTokens: BigInt(e.real_token_reserves), holders: new Map(), crossed: false,
+        });
       } else if (e.event === 'TradeEvent') {
         const c = coins.get(e.mint);
         if (c === undefined) continue;
+        const amt = BigInt(e.token_amount);
+        const had = c.holders.get(e.user) ?? 0n;
         if (e.is_buy) {
           c.buys++;
           c.buyers.add(e.user);
-        } else c.sells++;
+          c.holders.set(e.user, had + amt);
+        } else {
+          c.sells++;
+          c.holders.set(e.user, had > amt ? had - amt : 0n);
+        }
         c.lastTradeSlot = e.slot;
-        const r = Number(BigInt(e.real_sol_reserves)) / SOL;
+        const r = Number(BigInt(e.real_quote_reserves)) / SOL;
+        if (!c.crossed && r >= P.svCrossSol) {
+          c.crossed = true;
+          crossings.push(e.mint);
+        }
         const last = c.path[c.path.length - 1];
         if (last !== undefined && last[0] === e.slot) last[1] = r;
         else c.path.push([e.slot, r]);
@@ -215,11 +283,18 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       if (!book.armed && px >= avg * P.armMult) book.armed = true;
       const rec = coins.get(mint);
       let exit = false;
-      if (book.armed) exit = px <= book.peakPrice * (1 - P.trailFall);
-      else exit = px <= avg * (1 - P.hardStop) || now - book.openedSlot > P.probeSlots;
-      if (rec !== undefined && now - rec.lastTradeSlot > P.staleSlots) exit = true;
+      if (book.kind === 'survivor') {
+        // Survivor: stop on the blended cost, wide trail once armed, otherwise ride to completion.
+        if (!book.armed && px >= avg * P.svArm) book.armed = true;
+        exit = book.armed ? px <= book.peakPrice * (1 - P.svTrail) : px <= avg * P.svStop;
+        if (rec !== undefined && now - rec.lastTradeSlot > P.svStaleSlots) exit = true;
+      } else {
+        if (book.armed) exit = px <= book.peakPrice * (1 - P.trailFall);
+        else exit = px <= avg * (1 - P.hardStop) || now - book.openedSlot > P.probeSlots;
+        if (rec !== undefined && now - rec.lastTradeSlot > P.staleSlots) exit = true;
+      }
       // BankDesk: take part of a winner off the table once, let the rest ride the trail.
-      if (!exit && !book.banked && P.bankFrac > 0 && px >= avg * P.bankMult) {
+      if (!exit && book.kind !== 'survivor' && !book.banked && P.bankFrac > 0 && px >= avg * P.bankMult) {
         const part = BigInt(Math.floor(Number(h.token_amount) * P.bankFrac));
         if (part > 0n && part < h.token_amount) {
           orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
@@ -249,7 +324,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       const b = books.get(mint);
       const c = state.curves.get(mint);
       if (b === undefined || c === undefined || c.complete || b.closed) continue;
-      if (b.rungs >= P.maxRungs) continue;
+      if (P.mode === 'survivor' || b.kind === 'survivor' || b.rungs >= P.maxRungs) continue;
       const px = price(c.virtual_quote_reserves, c.virtual_token_reserves);
       if (px < b.lastRungPrice * (1 + P.rungStep)) continue;
       let size = lamports(Math.max(P.probeSol, b.lastRungSol || P.probeSol) * P.rungGrowth);
@@ -268,14 +343,74 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       b.lastRungSol = Number(size) / SOL;
     }
 
-    // ---- ProbeDesk (and QuotaDesk: relaxed gate while the distinct-coin count is behind pace)
+    // ---- SurvivorDesk (mode 'survivor'): coins that survived to svCrossSol of real reserve.
+    // A held survivor's target cost is svOpenSol plus svAddSol per further svAddStepSol of reserve since
+    // entry (at most svMaxAdds adds); each batch buys toward the target in chunks the per-reply size cap
+    // allows, inside the per-coin and total exposure caps (which count pending buys).
+    if (P.mode === 'survivor') {
+      const svCoinCap = lamports(equity * P.svCoinCapFrac);
+      const svExposureCap = lamports(equity * P.svExposureFrac);
+      const minChunk = lamports(0.01);
+      const topUp = (mint: string, b: Book, heldCost: bigint): void => {
+        const c = state.curves.get(mint);
+        if (c === undefined || c.complete || b.closed || orders.length >= cap) return;
+        const real = Number(c.real_quote_reserves) / SOL;
+        const adds = Math.min(P.svMaxAdds, Math.max(0, Math.floor((real - (b.entryReal ?? real)) / P.svAddStepSol)));
+        let size = lamports(P.svOpenSol + P.svAddSol * adds) - heldCost;
+        if (heldCost + size > svCoinCap) size = svCoinCap - heldCost;
+        if (exposure + size > svExposureCap) size = svExposureCap - exposure;
+        const sizeCap = state.maxBuyLamports(mint);
+        if (size > sizeCap) size = sizeCap;
+        if (size > free - tx) size = free - tx;
+        if (size < minChunk) return;
+        orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: P.buySlippageBps });
+        inFlight.add(mint);
+        exposure += size;
+        free -= size + tx;
+      };
+      for (const [mint, h] of state.positions) {
+        const b = books.get(mint);
+        if (b?.kind === 'survivor' && !inFlight.has(mint)) topUp(mint, b, h.cost_lamports);
+      }
+      for (const mint of crossings) {
+        if (orders.length >= cap || committed >= maxOpen) break;
+        // A closed bar probe on the same coin does not block it from becoming a survivor.
+        const old = books.get(mint);
+        if ((old !== undefined && !old.closed) || inFlight.has(mint) || state.positions.has(mint)) continue;
+        const rec = coins.get(mint);
+        const c = state.curves.get(mint);
+        if (rec === undefined || c === undefined || c.complete) continue;
+        if (now - rec.createdSlot < P.svMinAge) continue;
+        const float = rec.initRealTokens - c.real_token_reserves;
+        let top = 0n;
+        for (const v of rec.holders.values()) if (v > top) top = v;
+        if (float <= 0n || Number(top) / Number(float) > P.svMaxTopShare) continue;
+        const px = price(c.virtual_quote_reserves, c.virtual_token_reserves);
+        const b: Book = {
+          lastRungPrice: px, rungs: 0, lastRungSol: 0, peakPrice: px, openedSlot: now, armed: false, banked: false,
+          closed: false, kind: 'survivor', entryReal: Number(c.real_quote_reserves) / SOL,
+        };
+        const before = orders.length;
+        topUp(mint, b, 0n);
+        if (orders.length > before) {
+          books.set(mint, b);
+          committed++;
+        }
+      }
+    }
+
+    // ---- ProbeDesk (and QuotaDesk: relaxed gate while the distinct-coin count is behind pace).
+    // In 'survivor' mode only the QuotaDesk probes, and it leaves svReserveSlots free for survivors.
     for (const f of batch.fills) if (f.side === 'buy' && f.status === 'filled') filledCoins.add(f.mint);
     if (firstSlot < 0) firstSlot = now;
     const pace = (P.quotaCoins * Math.min(1, (now - firstSlot) / WINDOW_SLOTS));
     const behind = filledCoins.size + inFlightBuys(state) < pace;
     const probe = lamports(P.probeSol);
+    const survivorMode = P.mode === 'survivor';
+    const probeSlotLimit = survivorMode ? maxOpen - P.svReserveSlots : maxOpen;
+    const probeExposureCap = survivorMode ? lamports(equity * P.svExposureFrac) : exposureCap;
     for (const e of batch.events) {
-      if (orders.length >= cap || committed >= maxOpen) break;
+      if (orders.length >= cap || committed >= probeSlotLimit) break;
       if (e.event !== 'TradeEvent') continue;
       const mint = e.mint;
       if (books.has(mint) || inFlight.has(mint) || state.positions.has(mint)) continue;
@@ -285,6 +420,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       const real = Number(c.real_quote_reserves) / SOL;
       const age = now - rec.createdSlot;
       const strict =
+        !survivorMode &&
         age <= P.maxAgeSlots &&
         age >= P.minAgeSlots &&
         rec.buyers.size >= P.minBuyersPerSol * real &&
@@ -295,7 +431,7 @@ export function createBot(overrides: Partial<Params> = {}): Bot {
       const quota = behind && real >= P.quotaMinRealSol && real <= P.maxRealSol && rec.buyers.size >= P.quotaMinBuyers;
       if (!strict && !quota) continue;
       if (state.maxBuyLamports(mint) < probe || free < probe + tx) continue;
-      if (exposure + probe > exposureCap) continue;
+      if (exposure + probe > probeExposureCap) continue;
       const px = price(c.virtual_quote_reserves, c.virtual_token_reserves);
       orders.push({ side: 'buy', mint, quote_lamports: probe, max_slippage_bps: P.buySlippageBps });
       books.set(mint, { lastRungPrice: px, rungs: 0, lastRungSol: P.probeSol, peakPrice: px, openedSlot: now, armed: false, banked: false, closed: false });

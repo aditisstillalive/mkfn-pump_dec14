@@ -49,6 +49,27 @@ Kit grader (`grade-local --driver docker`, 24h dev day), both executions identic
   of the gains. `--stress 10` on rebuilt copies of the dev window: median -0.12, p10 -0.18,
   p90 -0.07 SOL, 10 of 10 lost money. Expect a small loss on an unseen window, not a profit.
 
+### Pass 3: survivor pyramid (tested, not adopted)
+
+`mode: 'survivor'` switches to a SurvivorDesk. It buys a coin at least `svMinAge` slots old when its
+real reserve first crosses `svCrossSol` on a buy, and skips coins where one wallet holds more than
+`svMaxTopShare` of the tokens sold. It opens `svOpenSol` and adds `svAddSol` per further `svAddStepSol`
+of reserve, chunked under the 1%-of-reserve order cap. It stops at `svStop` x cost; the trail arms at
+`svArm` and exits `svTrail` below the best price; otherwise the position rides to completion. In this
+mode the QuotaDesk probes only to meet the coin bar, and it keeps `svReserveSlots` free for survivors.
+
+| Survivor config | D1 | D2 | D3 | D4 | F1 | **H1** | **H2** | tune mean | **held-out mean** |
+|---|---|---|---|---|---|---|---|---|---|
+| suggested (200 slots, 30 SOL, 45%, 0.5 + 1.5/8 SOL x3, stop 0.65, arm 1.3, trail 40%) | -1.81 | -3.39 | -2.27 | +4.03 | -1.01 | **-0.46** | **-2.56** | -0.890 | **-1.513** |
+| best of 160-config neighbourhood sweep, ranked on tune only | +0.01 | -0.08 | +0.25 | +1.06 | +0.15 | **-0.80** | **-1.02** | +0.277 | **-0.912** |
+| pass 2 (kept) | +0.05 | -0.06 | -0.06 | -0.03 | -0.01 | **-0.08** | **-0.08** | -0.021 | **-0.080** |
+
+Across the sweep (`s5`), tune mean and held-out mean are anti-correlated (r = -0.40). The winner on
+tune comes from big wins on D4/F1 and gives them back on H1/H2. Max drawdown at the suggested
+settings reaches 43% (D2), close to the 50% bar. About half the sweep configs land above -0.080 on
+held-out, but picking one of them would be selecting on the held-out set. Pass 2 therefore stays the
+default.
+
 ## What the data says
 
 Four sweeps (870 configs) and five event studies over all 7 windows:
